@@ -3,15 +3,57 @@ use std::pin::Pin;
 
 use anyhow::{Context, Result};
 use atrium_api::app::bsky::feed::post::{RecordData, ReplyRefData};
+use atrium_api::app::bsky::richtext::facet;
 use atrium_api::com::atproto::repo::strong_ref::MainData;
-use atrium_api::types::string::Datetime;
+use atrium_api::types::Union;
+use atrium_api::types::string::{Datetime, RecordKey};
 use bsky_sdk::BskyAgent;
 use bsky_sdk::agent::config::Config;
-use tracing::{error, warn};
+use bsky_sdk::record::Record;
+use tracing::warn;
 
 use crate::config::BlueskyConfig;
 
 const BLUESKY_CHAR_LIMIT: usize = 300;
+
+/// Ends every post, as a link to the original. The address itself took 69 of the
+/// 300 characters, which split most posts in two, and could not be clicked.
+const SOURCE: &str = "Source";
+
+fn source_link(chunk: &str, url: &str) -> facet::Main {
+    let link = facet::LinkData {
+        uri: url.to_string(),
+    };
+    facet::MainData {
+        features: vec![Union::Refs(facet::MainFeaturesItem::Link(Box::new(
+            link.into(),
+        )))],
+        index: facet::ByteSliceData {
+            byte_start: chunk.len() - SOURCE.len(),
+            byte_end: chunk.len(),
+        }
+        .into(),
+    }
+    .into()
+}
+
+/// The same key for the same part of the same post, every time. After a lost
+/// connection nobody knows whether Bluesky took the post; writing it again under
+/// its key changes nothing, while a new record would show it twice.
+///
+/// It has to be a TID: 53 bits of microseconds and 10 free bits. Two posts can
+/// share a second, so a hash of the source fills everything below it.
+fn record_key(source: &str, time: &Datetime, part: usize) -> RecordKey {
+    const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+    let hash = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3) // FNV-1a
+    });
+    let second = time.as_ref().timestamp().max(0) as u64;
+    let micros = second * 1_000_000 + hash % 1_000_000;
+    let tid = (micros << 10) | (((hash >> 40) % 32) << 5) | (part as u64 % 32);
+    let key = (0..13).map(|i| ALPHABET[(tid >> (60 - 5 * i)) as usize % 32] as char);
+    RecordKey::new(key.collect()).expect("a TID is a valid record key")
+}
 
 pub struct BlueskyPublisher {
     agent: BskyAgent,
@@ -59,20 +101,6 @@ impl BlueskyPublisher {
         }
         Ok(())
     }
-
-    /// Remove records already created for a thread whose later chunks failed.
-    ///
-    /// Reverse order so a reader never sees a reply whose parent is gone.
-    async fn rollback(&self, uris: &[String]) {
-        for uri in uris.iter().rev() {
-            match self.agent.delete_record(uri).await {
-                Ok(_) => warn!("rolled back partial Bluesky thread post {uri}"),
-                Err(e) => {
-                    error!("orphaned partial Bluesky post {uri}, delete failed: {e}")
-                }
-            }
-        }
-    }
 }
 
 impl super::Publisher for BlueskyPublisher {
@@ -94,7 +122,11 @@ impl super::Publisher for BlueskyPublisher {
         source_url: Option<&str>,
         original_timestamp: Option<&str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        let status = super::format_post(text, source_url);
+        let source_url = source_url.map(str::to_string);
+        let status = match source_url {
+            Some(_) => format!("{text}\n\n{SOURCE}"),
+            None => text.to_string(),
+        };
         let timestamp = original_timestamp
             .and_then(|ts| ts.parse::<Datetime>().ok())
             .unwrap_or_else(Datetime::now);
@@ -103,10 +135,12 @@ impl super::Publisher for BlueskyPublisher {
             let chunks = super::split_into_chunks(&status, BLUESKY_CHAR_LIMIT);
             let mut root_ref: Option<(String, atrium_api::types::string::Cid)> = None;
             let mut parent_ref: Option<(String, atrium_api::types::string::Cid)> = None;
-            // URIs of chunks already accepted, so a mid-thread failure can be undone.
-            let mut posted: Vec<String> = Vec::new();
 
-            for chunk in &chunks {
+            for (i, chunk) in chunks.iter().enumerate() {
+                let facets = source_url
+                    .as_ref()
+                    .filter(|_| i + 1 == chunks.len())
+                    .map(|url| vec![source_link(chunk, url)]);
                 let reply = parent_ref.as_ref().map(|(parent_uri, parent_cid)| {
                     let (root_uri, root_cid) = root_ref.as_ref().unwrap();
                     ReplyRefData {
@@ -124,34 +158,26 @@ impl super::Publisher for BlueskyPublisher {
                     .into()
                 });
 
-                let response = match self
-                    .agent
-                    .create_record(RecordData {
-                        created_at: timestamp.clone(),
-                        text: chunk.clone(),
-                        embed: None,
-                        entities: None,
-                        facets: None,
-                        labels: None,
-                        langs: None,
-                        reply,
-                        tags: None,
-                    })
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(e) => {
-                        // Half a thread would otherwise sit on the account forever:
-                        // the publication is never marked, so the next cycle posts
-                        // the whole thread again. Undo what landed, then fail.
-                        self.rollback(&posted).await;
-                        return Err(anyhow::Error::new(e).context("failed to post to Bluesky"));
-                    }
-                };
+                // If this fails halfway through a thread, the next cycle writes all of
+                // it again under the same keys and so completes it.
+                let key = record_key(source_url.as_deref().unwrap_or(&status), &timestamp, i);
+                let response = RecordData {
+                    created_at: timestamp.clone(),
+                    text: chunk.clone(),
+                    embed: None,
+                    entities: None,
+                    facets,
+                    labels: None,
+                    langs: None,
+                    reply,
+                    tags: None,
+                }
+                .put(&self.agent, key)
+                .await
+                .context("failed to post to Bluesky")?;
 
                 let uri = response.uri.clone();
                 let cid = response.cid.clone();
-                posted.push(uri.clone());
 
                 if root_ref.is_none() {
                     root_ref = Some((uri.clone(), cid.clone()));
@@ -161,5 +187,58 @@ impl super::Publisher for BlueskyPublisher {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_link_covers_the_last_word() {
+        let status = format!("Um 🖤 that's all…\n\n{SOURCE}");
+        let link = source_link(&status, "https://truthsocial.com/@a/1");
+        assert_eq!(&status[link.index.byte_start..link.index.byte_end], SOURCE);
+        assert_eq!(
+            serde_json::to_value(&link).unwrap(),
+            serde_json::json!({
+                "index": {"byteStart": status.len() - 6, "byteEnd": status.len()},
+                "features": [{
+                    "$type": "app.bsky.richtext.facet#link",
+                    "uri": "https://truthsocial.com/@a/1"
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn record_keys_are_stable_and_distinct() {
+        let time: Datetime = "2026-12-27T17:02:25+00:00".parse().unwrap();
+        let key = |url: &str, part| record_key(url, &time, part).as_str().to_string();
+        // Must never change: a key from before an update has to match after it.
+        assert_eq!(key("https://truthsocial.com/@a/1", 0), "3n5o44rzepvl2");
+        let mut keys: Vec<_> = (0..200)
+            .flat_map(|n| (0..5).map(move |part| (n, part)))
+            .map(|(n, part)| key(&format!("https://truthsocial.com/@a/{n}"), part))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 1000);
+        // Sorts by time, like every other key
+        let later: Datetime = "2026-12-27T17:02:26+00:00".parse().unwrap();
+        assert!(record_key("a", &later, 0).as_str() > keys.last().unwrap().as_str());
+    }
+
+    /// The source must end up in the last part, whole, however long the text is.
+    #[test]
+    fn source_is_never_split() {
+        for n in 0..700 {
+            let status = format!(
+                "{}\n\n{SOURCE}",
+                "ab ".repeat(n / 3) + &"c".repeat(n % 3 + 1)
+            );
+            let chunks = super::super::split_into_chunks(&status, BLUESKY_CHAR_LIMIT);
+            assert!(chunks.last().unwrap().ends_with(SOURCE), "{n}");
+        }
     }
 }
