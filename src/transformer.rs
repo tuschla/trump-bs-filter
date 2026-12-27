@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use crate::claude;
 use crate::storage::PastRewrite;
 
-pub const MEMORY_EXAMPLE_COUNT: i64 = 3;
+pub const EXAMPLE_COUNT: i64 = 3;
 
 #[derive(Debug, Deserialize)]
 pub struct Pipeline {
@@ -64,8 +64,14 @@ pub fn sanitize_output(text: &str) -> String {
 /// True if the post has real prose worth rewriting. Retweet markers, bare URLs,
 /// @handles, #hashtags, and punctuation/emoji stubs carry no rewritable words —
 /// feeding them to the model makes it break character ("No text to rewrite...").
+///
+/// Reposts are out too: they are someone else's words, or a second rewrite of
+/// his own post.
 pub fn content_is_rewritable(content: &str) -> bool {
     let text = strip_html_tags(content);
+    if text.trim_start().starts_with("RT @") || text.trim() == "This Truth no longer exists." {
+        return false;
+    }
     for raw in text.split_whitespace() {
         if raw.starts_with("http://") || raw.starts_with("https://") {
             continue;
@@ -124,6 +130,11 @@ pub fn looks_like_refusal(text: &str) -> bool {
         "original post empty",
         "bare url",
         "bare rt",
+        "do that rewrite",
+        "share post content",
+        "help with this request",
+        "web access",
+        "need page content",
         "no headline",
     ];
     MARKERS.iter().any(|m| t.contains(m))
@@ -476,4 +487,31 @@ pub fn load_all(prompts_dir: &Path) -> Result<Vec<Pipeline>> {
     }
 
     Ok(pipelines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_his_own_words_are_rewritten() {
+        let quote = "RT: https://truthsocial.com/users/a/statuses/117833507048971527";
+        for nothing in [
+            "",
+            "https://a.com/x",
+            quote,
+            "RT @a",
+            "RT @aSome words",
+            "RT @realDonaldTrumpMAGA !",
+        ] {
+            assert!(!content_is_rewritable(nothing), "{nothing}");
+        }
+        for text in [
+            "MAGA!",
+            "News: https://a.com/x",
+            &format!("{quote}\nGreat!!!"),
+        ] {
+            assert!(content_is_rewritable(text), "{text}");
+        }
+    }
 }

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use tracing::{info, warn};
 
 use crate::storage::Storage;
@@ -50,7 +50,7 @@ pub async fn fetch_truths_ts(client: &reqwest::Client, account_id: &str) -> Resu
                 .get("content")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let content = strip_html_tags(&html_escape::decode_html_entities(raw));
+            let content = post_text(raw);
             if content.is_empty() {
                 return None;
             }
@@ -103,8 +103,7 @@ pub async fn fetch_truths(client: &reqwest::Client, feed_url: &str) -> Result<Ve
                 .or_else(|| entry.summary.map(|s| s.content))
                 .unwrap_or_default();
 
-            let content = html_escape::decode_html_entities(&content).into_owned();
-            let content = strip_html_tags(&content);
+            let content = post_text(&content);
 
             if content.is_empty() {
                 return None;
@@ -266,11 +265,7 @@ pub async fn backfill(client: &reqwest::Client, storage: &Storage) -> Result<u64
             let content = status
                 .select(&content_sel)
                 .next()
-                .map(|el| {
-                    let raw = el.inner_html();
-                    let decoded = html_escape::decode_html_entities(&raw).into_owned();
-                    strip_html_tags(&decoded)
-                })
+                .map(|el| post_text(&el.inner_html()))
                 .unwrap_or_default();
 
             if content.is_empty() {
@@ -370,10 +365,7 @@ pub async fn recover_missing(
         let mut content = doc
             .select(&content_sel)
             .next()
-            .map(|el| {
-                let decoded = html_escape::decode_html_entities(&el.inner_html()).into_owned();
-                strip_html_tags(&decoded)
-            })
+            .map(|el| post_text(&el.inner_html()))
             .unwrap_or_default();
         if content.is_empty() {
             // Media-only post. A bare URL is stored so the id stays known; the
@@ -456,18 +448,59 @@ fn extract_next_cursor(html: &str) -> Option<String> {
     last_cursor
 }
 
-fn strip_html_tags(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut inside_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => inside_tag = true,
-            '>' => inside_tag = false,
-            _ if !inside_tag => output.push(ch),
-            _ => {}
+/// The post's own words from its HTML, the same whichever source it came from.
+///
+/// The mirror adds a "View image" link per attachment and, after "Quoted" or
+/// "Reposted", the whole other post. Read as text, these turned photos and bare
+/// quotes into made-up rewrites: 389 were published before this was noticed.
+fn post_text(html: &str) -> String {
+    let mut text = String::new();
+    push_text(Html::parse_fragment(html).root_element(), &mut text);
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn push_text(element: ElementRef, out: &mut String) {
+    for node in element.children() {
+        if let Some(text) = node.value().as_text() {
+            out.push_str(text);
+        }
+        let Some(child) = ElementRef::wrap(node) else {
+            continue;
+        };
+        let start = out.len();
+        match child.value().name() {
+            "blockquote" => {}
+            "a" if links_to(child, "/attachments/") => {}
+            "p" if introduces_other_post(child) => {}
+            "br" => out.push('\n'),
+            "p" => {
+                out.push('\n');
+                push_text(child, out);
+                out.push('\n');
+            }
+            _ => {
+                push_text(child, out);
+                // A quote starts "<span>RT: https://...</span>Comment"
+                if out[start..].trim_start().starts_with("RT: http") {
+                    out.push('\n');
+                }
+            }
         }
     }
-    output.trim().to_string()
+}
+
+fn links_to(element: ElementRef, part: &str) -> bool {
+    element.attr("href").is_some_and(|href| href.contains(part))
+}
+
+/// The mirror's 'Quoted <a href="https://www.trumpstruth.org/statuses/1">Donald J. Trump</a>'
+/// above the blockquote with the other post.
+fn introduces_other_post(p: ElementRef) -> bool {
+    let text = p.text().collect::<String>();
+    (text.starts_with("Quoted ") || text.starts_with("Reposted "))
+        && p.child_elements()
+            .any(|a| links_to(a, "trumpstruth.org/statuses/"))
 }
 
 #[cfg(test)]
@@ -515,6 +548,46 @@ mod tests {
         // The channel's own <link> precedes the items; it must never be treated
         // as an item and inherit the first item's permalink.
         assert!(!map.contains_key("https://trumpstruth.org/feed"));
+    }
+
+    const IMAGE: &str =
+        r#"<p><a href="https://x.linodeobjects.com/attachments/1/a.jpg">View image</a></p>"#;
+    const QUOTED: &str = r#"<p>Quoted <a href="https://www.trumpstruth.org/statuses/1">Donald J. Trump</a></p><blockquote><p>Old post</p></blockquote>"#;
+
+    #[test]
+    fn only_the_posts_own_words_count() {
+        assert_eq!(post_text(&format!("<p></p>{IMAGE}{IMAGE}")), "");
+        assert_eq!(
+            post_text(&format!("<p>MAGA &amp; more!</p>{IMAGE}")),
+            "MAGA & more!"
+        );
+        assert_eq!(
+            post_text(
+                r#"<p>One<br />two</p><p>See <a href="https://nypost.com/x"><span>https://</span><span>nypost.com/x</span></a></p>"#
+            ),
+            "One\ntwo\nSee https://nypost.com/x"
+        );
+        assert_eq!(
+            post_text("<p>I was Quoted by <a href=\"https://a.com\">them</a></p>"),
+            "I was Quoted by them"
+        );
+        assert_eq!(post_text("no tags, 1 < 2"), "no tags, 1 < 2");
+    }
+
+    #[test]
+    fn quotes_and_reposts_lose_the_other_post() {
+        let link = "RT: https://truthsocial.com/users/realDonaldTrump/statuses/117833507048971527";
+        let quote = |comment: &str| {
+            post_text(&format!(
+                "<p><span><br />{link}</span>{comment}</p>{IMAGE}{QUOTED}"
+            ))
+        };
+        assert_eq!(quote(""), link);
+        assert_eq!(quote("Greg is GREAT."), format!("{link}\nGreg is GREAT."));
+
+        let repost = r#"<p>RT <span class="h-card"><a href="https://truthsocial.com/@x">@<span>x</span></a></span>Hello</p>"#;
+        let reposted = QUOTED.replace("Quoted", "Reposted");
+        assert_eq!(post_text(&format!("{repost}{reposted}")), "RT @xHello");
     }
 
     /// recover stores what this returns as primary key and Bluesky createdAt. A

@@ -150,13 +150,20 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn get_recent_rewrites(&self, style: &str, limit: i64) -> Result<Vec<PastRewrite>> {
+    /// Style examples: random short rewrites from the whole archive.
+    ///
+    /// They used to be the latest three. The daemon then copied itself: from
+    /// 2026-10-05 on, all 1700 rewrites began "I'm President Donald J. Trump and
+    /// um" and most ended alike. Those stay out for good.
+    pub async fn get_example_rewrites(&self, style: &str, limit: i64) -> Result<Vec<PastRewrite>> {
         let rows = sqlx::query_as::<_, PastRewrite>(
             "SELECT t.content as original, r.content as rewritten \
              FROM rewrites r \
              JOIN truths t ON r.truth_id = t.id \
              WHERE r.style = ? \
-             ORDER BY r.created_at DESC \
+               AND LENGTH(r.content) BETWEEN 90 AND 280 \
+               AND r.content NOT LIKE 'I''m President%' \
+             ORDER BY RANDOM() \
              LIMIT ?",
         )
         .bind(style)

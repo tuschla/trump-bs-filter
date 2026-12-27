@@ -19,10 +19,10 @@ it left off.
 
 | Path | What |
 |---|---|
-| `src/fetcher.rs` | Truth Social API (rustls only, the edge blocks OpenSSL) and the trumpstruth.org RSS mirror as fallback. Both key posts by the canonical Truth Social URL. |
-| `src/transformer.rs` | Pipelines loaded from `prompts/*.toml`: model, effort, stages, optional audit stage, output sanitizing, refusal filter. |
+| `src/fetcher.rs` | Truth Social API (rustls only, the edge blocks OpenSSL) and the trumpstruth.org RSS mirror as fallback, for 10 minutes after each refusal. Both key posts by the canonical Truth Social URL and keep only the post's own words: no attachment links, no quoted post. |
+| `src/transformer.rs` | Pipelines loaded from `prompts/*.toml`: model, effort, stages, optional audit stage, output sanitizing, refusal filter. Style examples are random rewrites from the archive. Reposts and posts without words are skipped. |
 | `src/claude.rs` | Runs `claude -p` per stage. Auth failures pause transforms with backoff; 429s sleep until the reset. |
-| `src/publisher/` | Bluesky (threads over 300 chars, rollback on partial failure, re-login on lost session) and Mastodon. |
+| `src/publisher/` | Bluesky (threads over 300 chars, record keys derived from the source so a retry never posts twice, re-login on lost session) and Mastodon. |
 | `prompts/` | Git submodule (private) with the style prompts. |
 | `scripts/check-ingest-health.py` | External health check, see below. |
 | `deploy/truenas-app.yaml` | TrueNAS "Install via YAML" app. |

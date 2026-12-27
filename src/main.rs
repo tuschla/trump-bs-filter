@@ -18,6 +18,12 @@ use transformer::Pipeline;
 
 const AUTH_BACKOFF_MIN: Duration = Duration::from_secs(60);
 const AUTH_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+/// A post the model refuses this often is skipped. Without a limit, every poll
+/// would ask again, forever.
+const REFUSALS: usize = 2;
+/// How long the mirror serves alone after the API refused us. Asking on every
+/// poll meant 5700 refused requests a day, for weeks.
+const API_RETRY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Parser)]
 #[command(
@@ -93,7 +99,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Fetch => {
-            fetch(&http, &config, &storage).await?;
+            fetch(&http, &config, &storage, &mut None).await?;
         }
         Command::Backfill => {
             let count = fetcher::backfill(&http, &storage).await?;
@@ -127,7 +133,7 @@ async fn main() -> Result<()> {
             publish_pending(&storage, &pipelines, &publishers).await?;
         }
         Command::Once => {
-            fetch(&http, &config, &storage).await?;
+            fetch(&http, &config, &storage, &mut None).await?;
             transform(&config, &storage, &pipelines).await?;
             let publishers = create_publishers(&config).await?;
             publish_pending(&storage, &pipelines, &publishers).await?;
@@ -140,8 +146,9 @@ async fn main() -> Result<()> {
             // outage; the pause doubles so a dead login is probed, not hammered.
             let mut auth_backoff = AUTH_BACKOFF_MIN;
             let mut transforms_paused_until: Option<tokio::time::Instant> = None;
+            let mut api_paused_until: Option<tokio::time::Instant> = None;
             loop {
-                if let Err(e) = fetch(&http, &config, &storage).await {
+                if let Err(e) = fetch(&http, &config, &storage, &mut api_paused_until).await {
                     error!("fetch failed: {e:#}");
                 }
                 if transforms_paused_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
@@ -170,7 +177,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::DryRun => {
-            fetch(&http, &config, &storage).await?;
+            fetch(&http, &config, &storage, &mut None).await?;
             transform(&config, &storage, &pipelines).await?;
         }
     }
@@ -182,6 +189,7 @@ async fn fetch(
     http: &reqwest::Client,
     config: &config::Config,
     storage: &storage::Storage,
+    api_paused_until: &mut Option<tokio::time::Instant>,
 ) -> Result<()> {
     let truths = if config.feed.source == "truthsocial" {
         let account_id = config
@@ -194,15 +202,28 @@ async fn fetch(
         // The API is the low-latency path but is edge-blocked without warning.
         // Degrade to the mirror (~160s lag) rather than going dark; both paths key
         // posts by the canonical Truth Social permalink, so this cannot duplicate.
-        match fetcher::fetch_truths_ts(http, account_id).await {
-            Ok(truths) => truths,
-            Err(e) => {
-                warn!(
-                    "Truth Social API fetch failed, falling back to {}: {e:#}",
-                    config.feed.url
-                );
-                fetcher::fetch_truths(http, &config.feed.url).await?
+        let from_api = if api_paused_until.is_none_or(|t| tokio::time::Instant::now() >= t) {
+            match fetcher::fetch_truths_ts(http, account_id).await {
+                Ok(truths) => {
+                    *api_paused_until = None;
+                    Some(truths)
+                }
+                Err(e) => {
+                    warn!(
+                        "Truth Social API fetch failed, using {} for {}s: {e:#}",
+                        config.feed.url,
+                        API_RETRY.as_secs()
+                    );
+                    *api_paused_until = Some(tokio::time::Instant::now() + API_RETRY);
+                    None
+                }
             }
+        } else {
+            None
+        };
+        match from_api {
+            Some(truths) => truths,
+            None => fetcher::fetch_truths(http, &config.feed.url).await?,
         }
     } else {
         fetcher::fetch_truths(http, &config.feed.url).await?
@@ -285,40 +306,67 @@ async fn transform(
             .try_for_each_concurrent(concurrency, |truth| {
                 let pipeline_name = &pipeline.name;
                 async move {
-                    let memory = match storage
-                        .get_recent_rewrites(pipeline_name, transformer::MEMORY_EXAMPLE_COUNT)
-                        .await
-                    {
-                        Ok(m) => m,
-                        Err(e) => {
-                            error!("[{pipeline_name}] failed to get memory for {}: {e:#}", truth.id);
-                            return Ok(());
-                        }
-                    };
-
-                    match pipeline.run(&truth.content, &memory).await {
-                        Ok(rewritten) => {
-                            if transformer::looks_like_refusal(&rewritten) {
-                                warn!(
-                                    "[{pipeline_name}] discarding out-of-character refusal for {}: {}",
-                                    truth.id,
-                                    rewritten.chars().take(80).collect::<String>()
+                    for _ in 0..REFUSALS {
+                        let examples = match storage
+                            .get_example_rewrites(pipeline_name, transformer::EXAMPLE_COUNT)
+                            .await
+                        {
+                            Ok(examples) => examples,
+                            Err(e) => {
+                                error!(
+                                    "[{pipeline_name}] failed to get examples for {}: {e:#}",
+                                    truth.id
                                 );
                                 return Ok(());
                             }
-                            if let Err(e) = storage
-                                .insert_rewrite(&truth.id, pipeline_name, &rewritten)
-                                .await
-                            {
-                                error!("[{pipeline_name}] failed to store rewrite for {}: {e:#}", truth.id);
-                            } else {
-                                info!("transformed [{pipeline_name}]: {}", truth.id);
+                        };
+                        let rewritten = match pipeline.run(&truth.content, &examples).await {
+                            Ok(rewritten) => rewritten,
+                            Err(e) if e.downcast_ref::<claude::AuthError>().is_some() => {
+                                return Err(e);
+                            }
+                            Err(e) => {
+                                error!(
+                                    "[{pipeline_name}] transform failed for {}: {e:#}",
+                                    truth.id
+                                );
+                                return Ok(());
+                            }
+                        };
+                        if transformer::looks_like_refusal(&rewritten) {
+                            warn!(
+                                "[{pipeline_name}] discarding out-of-character refusal for {}: {}",
+                                truth.id,
+                                rewritten.chars().take(80).collect::<String>()
+                            );
+                            continue;
+                        }
+                        match storage
+                            .insert_rewrite(&truth.id, pipeline_name, &rewritten)
+                            .await
+                        {
+                            Ok(()) => info!("transformed [{pipeline_name}]: {}", truth.id),
+                            Err(e) => {
+                                error!(
+                                    "[{pipeline_name}] failed to store rewrite for {}: {e:#}",
+                                    truth.id
+                                );
                             }
                         }
-                        Err(e) if e.downcast_ref::<claude::AuthError>().is_some() => return Err(e),
-                        Err(e) => {
-                            error!("[{pipeline_name}] transform failed for {}: {e:#}", truth.id);
-                        }
+                        return Ok(());
+                    }
+                    warn!(
+                        "[{pipeline_name}] giving up on {}: refused {REFUSALS} times",
+                        truth.id
+                    );
+                    if let Err(e) = storage
+                        .mark_transform_skipped(&truth.id, pipeline_name)
+                        .await
+                    {
+                        error!(
+                            "[{pipeline_name}] failed to record skip for {}: {e:#}",
+                            truth.id
+                        );
                     }
                     Ok(())
                 }

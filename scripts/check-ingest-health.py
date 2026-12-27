@@ -260,7 +260,7 @@ def main() -> int:
                         )
 
     # 5. Early warning: the API is the low-latency path. If it is blocked we are
-    #    running on the mirror, which still works but costs ~160s of extra lag.
+    #    running on the mirror, which still works but costs about 45s of extra lag.
     account = config["feed"].get("truthsocial_account_id")
     if config["feed"].get("source") == "truthsocial" and account:
         api = (
@@ -271,7 +271,7 @@ def main() -> int:
         if api_status != 200:
             warnings.append(
                 f"Truth Social API returning HTTP {api_status}; running degraded "
-                "on the mirror fallback (~160s extra latency)"
+                "on the mirror fallback (posts appear about 45s later)"
             )
 
     for message in critical:
