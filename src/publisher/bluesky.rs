@@ -10,6 +10,7 @@ use atrium_api::types::string::{Datetime, RecordKey};
 use bsky_sdk::BskyAgent;
 use bsky_sdk::agent::config::Config;
 use bsky_sdk::record::Record;
+use chrono::TimeDelta;
 use tracing::warn;
 
 use crate::config::BlueskyConfig;
@@ -53,6 +54,13 @@ fn record_key(source: &str, time: &Datetime, part: usize) -> RecordKey {
     let tid = (micros << 10) | (((hash >> 40) % 32) << 5) | (part as u64 % 32);
     let key = (0..13).map(|i| ALPHABET[(tid >> (60 - 5 * i)) as usize % 32] as char);
     RecordKey::new(key.collect()).expect("a TID is a valid record key")
+}
+
+/// Each part of a thread a millisecond after the one before. With equal times a
+/// profile lists only the last part, so a post in two parts showed up as nothing
+/// but its source line: 1173 of 1307 posts from October to December 2026.
+fn part_time(time: &Datetime, part: usize) -> Datetime {
+    Datetime::new(*time.as_ref() + TimeDelta::milliseconds(part as i64))
 }
 
 pub struct BlueskyPublisher {
@@ -162,7 +170,7 @@ impl super::Publisher for BlueskyPublisher {
                 // it again under the same keys and so completes it.
                 let key = record_key(source_url.as_deref().unwrap_or(&status), &timestamp, i);
                 let response = RecordData {
-                    created_at: timestamp.clone(),
+                    created_at: part_time(&timestamp, i),
                     text: chunk.clone(),
                     embed: None,
                     entities: None,
@@ -227,6 +235,17 @@ mod tests {
         // Sorts by time, like every other key
         let later: Datetime = "2026-12-27T17:02:26+00:00".parse().unwrap();
         assert!(record_key("a", &later, 0).as_str() > keys.last().unwrap().as_str());
+    }
+
+    #[test]
+    fn parts_have_their_own_time() {
+        let time: Datetime = "2026-12-27T17:02:25+00:00".parse().unwrap();
+        let times: Vec<_> = (0..3)
+            .map(|i| part_time(&time, i).as_str().to_string())
+            .collect();
+        assert_eq!(times[0], "2026-12-27T17:02:25.000000Z");
+        assert_eq!(times[1], "2026-12-27T17:02:25.001000Z");
+        assert_eq!(times[2], "2026-12-27T17:02:25.002000Z");
     }
 
     /// The source must end up in the last part, whole, however long the text is.
