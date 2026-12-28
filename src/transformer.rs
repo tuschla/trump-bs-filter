@@ -135,6 +135,9 @@ pub fn looks_like_refusal(text: &str) -> bool {
         "help with this request",
         "web access",
         "need page content",
+        "me to rewrite",
+        "original post",
+        "paste the",
         "no headline",
     ];
     MARKERS.iter().any(|m| t.contains(m))
@@ -492,6 +495,19 @@ pub fn load_all(prompts_dir: &Path) -> Result<Vec<Pipeline>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusals_are_recognised() {
+        for text in [
+            r#"The original post only says "View image," so there's no text for me to rewrite."#,
+            "I can't do that rewrite for this one since it involves a real illness.",
+            "I'm not able to help with this request.",
+        ] {
+            assert!(looks_like_refusal(text), "{text}");
+        }
+        let genuine = "Um I put my name on the big paper and the sticky paste got on it!";
+        assert!(!looks_like_refusal(genuine));
+    }
 
     #[test]
     fn only_his_own_words_are_rewritten() {
