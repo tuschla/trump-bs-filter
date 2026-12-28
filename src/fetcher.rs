@@ -456,8 +456,16 @@ fn extract_next_cursor(html: &str) -> Option<String> {
 fn post_text(html: &str) -> String {
     let mut text = String::new();
     push_text(Html::parse_fragment(html).root_element(), &mut text);
-    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let lines = text.lines().map(str::trim);
+    let lines = lines.filter(|l| !l.is_empty() && !is_attachment_label(l));
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// "View image", "View video", also several in a row. Only the words tell: the link
+/// behind them leads to the original file at first and to the mirror's copy later.
+fn is_attachment_label(text: &str) -> bool {
+    let words: Vec<_> = text.split_whitespace().collect();
+    !words.is_empty() && words.chunks(2).all(|w| w.len() == 2 && w[0] == "View")
 }
 
 fn push_text(element: ElementRef, out: &mut String) {
@@ -471,7 +479,7 @@ fn push_text(element: ElementRef, out: &mut String) {
         let start = out.len();
         match child.value().name() {
             "blockquote" => {}
-            "a" if links_to(child, "/attachments/") => {}
+            "a" if is_attachment_label(&child.text().collect::<String>()) => {}
             "p" if introduces_other_post(child) => {}
             "br" => out.push('\n'),
             "p" => {
@@ -490,17 +498,15 @@ fn push_text(element: ElementRef, out: &mut String) {
     }
 }
 
-fn links_to(element: ElementRef, part: &str) -> bool {
-    element.attr("href").is_some_and(|href| href.contains(part))
-}
-
 /// The mirror's 'Quoted <a href="https://www.trumpstruth.org/statuses/1">Donald J. Trump</a>'
 /// above the blockquote with the other post.
 fn introduces_other_post(p: ElementRef) -> bool {
     let text = p.text().collect::<String>();
     (text.starts_with("Quoted ") || text.starts_with("Reposted "))
-        && p.child_elements()
-            .any(|a| links_to(a, "trumpstruth.org/statuses/"))
+        && p.child_elements().any(|a| {
+            a.attr("href")
+                .is_some_and(|href| href.contains("trumpstruth.org/statuses/"))
+        })
 }
 
 #[cfg(test)]
@@ -557,6 +563,15 @@ mod tests {
     #[test]
     fn only_the_posts_own_words_count() {
         assert_eq!(post_text(&format!("<p></p>{IMAGE}{IMAGE}")), "");
+        // In the first minutes the link leads elsewhere: 13 such posts got through
+        let fresh = r#"<a href="https://static-assets-1.truthsocial.com/a.jpg">View image</a>"#;
+        assert_eq!(post_text(&format!("<p></p><p>{fresh} {fresh}</p>")), "");
+        assert_eq!(post_text(&format!("<p>MAGA! {fresh}</p>")), "MAGA!");
+        assert_eq!(post_text("<p></p><p>View video</p>"), "");
+        assert_eq!(
+            post_text("<p>View this great video!</p>"),
+            "View this great video!"
+        );
         assert_eq!(
             post_text(&format!("<p>MAGA &amp; more!</p>{IMAGE}")),
             "MAGA & more!"

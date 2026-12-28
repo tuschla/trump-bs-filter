@@ -50,11 +50,11 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
 TAG_RE = re.compile(r"<[^>]+>")
-# The mirror appends one '<a href=".../attachments/...">View image</a>' per media
+# The mirror appends one '<a href="...">View image</a>' (or "View video") per media
 # attachment. Truth Social's own content field, which the daemon stores, has no
 # such text, so without this a media-only post reads as text the daemon missed
 # and raises a false "ingest behind" that holds until the next real post.
-ATTACHMENT_LINK_RE = re.compile(r'<a\s[^>]*href="[^"]*/attachments/[^"]*"[^>]*>.*?</a>', re.I | re.S)
+ATTACHMENT_LINK_RE = re.compile(r"<a\s[^>]*>\s*View \w+\s*</a>")
 
 
 def strip_tags(raw: str) -> str:
