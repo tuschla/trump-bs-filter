@@ -43,13 +43,14 @@ fn source_link(chunk: &str, url: &str) -> facet::Main {
 /// its key changes nothing, while a new record would show it twice.
 ///
 /// It has to be a TID: 53 bits of microseconds and 10 free bits. Two posts can
-/// share a second, so a hash of the source fills everything below it.
-fn record_key(source: &str, time: &Datetime, part: usize) -> RecordKey {
+/// share a second, so a hash of the source fills everything below it. A post without
+/// a time counts as from 1970: the time of the attempt would differ on the next one.
+fn record_key(source: &str, time: Option<&Datetime>, part: usize) -> RecordKey {
     const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
     let hash = source.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3) // FNV-1a
     });
-    let second = time.as_ref().timestamp().max(0) as u64;
+    let second = time.map_or(0, |t| t.as_ref().timestamp().max(0) as u64);
     let micros = second * 1_000_000 + hash % 1_000_000;
     let tid = (micros << 10) | (((hash >> 40) % 32) << 5) | (part as u64 % 32);
     let key = (0..13).map(|i| ALPHABET[(tid >> (60 - 5 * i)) as usize % 32] as char);
@@ -135,9 +136,8 @@ impl super::Publisher for BlueskyPublisher {
             Some(_) => format!("{text}\n\n{SOURCE}"),
             None => text.to_string(),
         };
-        let timestamp = original_timestamp
-            .and_then(|ts| ts.parse::<Datetime>().ok())
-            .unwrap_or_else(Datetime::now);
+        let posted = original_timestamp.and_then(|ts| ts.parse::<Datetime>().ok());
+        let timestamp = posted.clone().unwrap_or_else(Datetime::now);
         Box::pin(async move {
             self.ensure_session().await?;
             let chunks = super::split_into_chunks(&status, BLUESKY_CHAR_LIMIT);
@@ -168,7 +168,8 @@ impl super::Publisher for BlueskyPublisher {
 
                 // If this fails halfway through a thread, the next cycle writes all of
                 // it again under the same keys and so completes it.
-                let key = record_key(source_url.as_deref().unwrap_or(&status), &timestamp, i);
+                let source = source_url.as_deref().unwrap_or(&status);
+                let key = record_key(source, posted.as_ref(), i);
                 let response = RecordData {
                     created_at: part_time(&timestamp, i),
                     text: chunk.clone(),
@@ -222,7 +223,7 @@ mod tests {
     #[test]
     fn record_keys_are_stable_and_distinct() {
         let time: Datetime = "2026-12-27T17:02:25+00:00".parse().unwrap();
-        let key = |url: &str, part| record_key(url, &time, part).as_str().to_string();
+        let key = |url: &str, part| record_key(url, Some(&time), part).as_str().to_string();
         // Must never change: a key from before an update has to match after it.
         assert_eq!(key("https://truthsocial.com/@a/1", 0), "3n5o44rzepvl2");
         let mut keys: Vec<_> = (0..200)
@@ -234,7 +235,10 @@ mod tests {
         assert_eq!(keys.len(), 1000);
         // Sorts by time, like every other key
         let later: Datetime = "2026-12-27T17:02:26+00:00".parse().unwrap();
-        assert!(record_key("a", &later, 0).as_str() > keys.last().unwrap().as_str());
+        assert!(record_key("a", Some(&later), 0).as_str() > keys.last().unwrap().as_str());
+        // Without a time: valid, and still one key per post and part
+        assert_ne!(record_key("a", None, 0), record_key("b", None, 0));
+        assert_ne!(record_key("a", None, 0), record_key("a", None, 1));
     }
 
     #[test]
