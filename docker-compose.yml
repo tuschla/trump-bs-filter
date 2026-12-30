@@ -12,10 +12,16 @@ x-app-user: &app-user "${APP_UID:-1000}:${APP_GID:-1000}"
 
 services:
   headroom:
-    image: ghcr.io/headroomlabs-ai/headroom:0.37.0-nonroot
+    image: ghcr.io/headroomlabs-ai/headroom:0.46.0-nonroot
+    # Since 0.45 it listens on loopback only and refuses an open port without a
+    # token. The port is not published; only this app's own network reaches it.
+    command: ["--host", "0.0.0.0", "--port", "8787"]
     user: *app-user
     environment:
       HOME: /home/nonroot
+      HEADROOM_ALLOW_UNAUTHENTICATED_BIND: "1"
+      HEADROOM_BEACON: "off"       # no usage reports to the maker
+      HEADROOM_TELEMETRY: "off"
     volumes:
       - ./headroom:/home/nonroot/.headroom
     restart: unless-stopped
